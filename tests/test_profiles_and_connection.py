@@ -155,7 +155,10 @@ class ConnectionTests(unittest.TestCase):
     def test_service_activity_does_not_imply_network_connectivity(self):
         with patch.object(connection_check, "service_state", return_value=("active", "10")):
             with patch.object(connection_check, "tun_status", return_value="Up"):
-                with patch.object(connection_check, "probe_internet", return_value=("Unavailable", "Could not reach")):
+                with patch.object(
+                    connection_check, "probe_network",
+                    return_value=connection_check.InternetProbe("Unavailable", "Could not reach"),
+                ):
                     connection = connection_check.check_connection(include_internet=True)
         self.assertEqual(connection.service, "active")
         self.assertEqual(connection.internet, "Could not reach")

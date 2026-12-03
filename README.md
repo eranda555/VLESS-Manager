@@ -1,6 +1,6 @@
 # VLESS VPN Manager
 
-A PySide6 desktop application for Ubuntu that manages an existing Xray VLESS TUN setup. It supports VLESS links with **TCP, TLS, and `encryption=none`**. It can import and save server profiles, generate and validate full Xray configurations, control the existing VPN service, and check internet reachability and public IP.
+A PySide6 desktop application for Ubuntu that manages an existing Xray VLESS TUN setup. It supports VLESS links with **TCP, TLS, and `encryption=none`**. Import and edit profiles, validate and restore configurations, manage the service, and check internet reachability.
 
 The app uses Python 3, Qt for Python, and Xray's JSON configuration format. The privileged helper uses Ubuntu's PolicyKit authentication and systemd. Configuration validation was exercised with Xray 26.11.9.
 
@@ -30,15 +30,14 @@ sudo apt update
 sudo apt install git python3
 git clone https://github.com/eranda555/VLESS-Manager.git
 cd VLESS-Manager
-python3 packaging/build_deb.py
-sudo apt install "$PWD/dist/vless-manager_0.1.0_all.deb"
+bash install-ubuntu.sh
 ```
 
-If someone gave you the built `.deb`, open a terminal in the directory containing the file and run `sudo apt install ./vless-manager_0.1.0_all.deb`. A package install includes the app-menu entry and helper.
+Use `bash install-ubuntu.sh --build-only` to create the package without installing it. If someone gave you the built `.deb`, open a terminal in the directory containing the file and run `sudo apt install ./vless-manager_0.2.1_all.deb`. A package install includes the app-menu entry and helper.
 
 ### 3. Create your private configuration template
 
-Run this once per Ubuntu account to enable **Generate Configuration** and **Validate Configuration**. The template comes from your own working Xray setup.
+The installer can copy the working template when it is missing. If you installed a copied package directly, run this once per Ubuntu account to enable **Generate Configuration** and **Validate Configuration**.
 
 ```bash
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/vless-manager"
@@ -59,7 +58,8 @@ Open **VLESS VPN Manager** from the Ubuntu application menu, or run `vless-manag
 2. In **Configuration**, click **Generate Configuration** to preview the full JSON. Click **Validate Configuration** to run Xray's configuration test. **Save JSON** exports the complete configuration with owner-only permissions.
 3. After validation succeeds, click **Apply Configuration**, review the confirmation, and approve the Ubuntu authentication prompt. This applies the selected profile and starts or restarts Xray. The helper verifies the unit, validates the complete system configuration, keeps a timestamped backup, and restores the previous configuration if the restart fails.
 4. On **Dashboard**, use **Check Status** to verify the service and TUN interface, then **Check My IP** to check internet reachability over HTTPS and see the observed public IP. **Disconnect VPN** stops the service. **Connect VPN** starts it again with the last configuration you applied. [ipify API](https://www.ipify.org/)
-5. Open **Activity** for recent validation, profile, service, and connection results from this and previous sessions.
+5. Use **Load Backups** in Configuration to view the managed backup history, then select and confirm a backup to restore it. Open **Activity** for recent results and **Clear Activity** to clear the app log.
+6. Use **Settings** to adjust the diagnostic target, timeout, refresh interval, theme and launch status check. Privileged operations use the fixed installed target.
 
 If the config has no `mzvpn` outbound, the app adds it. When another outbound is the default, it adds a last-priority rule for unmatched traffic from the tagged VPN TUN interface. Existing routing rules take precedence and the outbound order is preserved. Ambiguous TUN tags, custom routing scripts, and catch-all rules that send all selected TUN traffic elsewhere require administrator review before applying. [Xray routing reference](https://xtls.github.io/en/config/routing.html)
 
@@ -90,11 +90,20 @@ To build and install an update from the existing clone, pull the latest source a
 
 ```bash
 git pull
-python3 packaging/build_deb.py --version 0.1.1
-sudo apt install "$PWD/dist/vless-manager_0.1.1_all.deb"
+python3 packaging/build_deb.py --version 0.2.2
+sudo apt install "$PWD/dist/vless-manager_0.2.2_all.deb"
 ```
 
 To remove the desktop app and its packaged helper, run `sudo apt remove vless-manager`. Xray and the private data stored by your Ubuntu account are managed separately.
+
+## Documentation and learning
+
+The Markdown guides and PDF are available separately in the repository's `docs/` directory.
+
+- [Documentation index](docs/README.md)
+- [Installation](docs/INSTALLATION_GUIDE.md) and [usage](docs/USER_GUIDE.md)
+- [Technical lessons and exercises](docs/LEARNING_CENTER.md)
+- [Complete technical guide PDF](docs/VLESS_VPN_MANAGER_COMPLETE_GUIDE.pdf)
 
 ## Security and files
 

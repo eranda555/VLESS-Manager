@@ -168,6 +168,94 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(self.window.save_profile_button.isEnabled())
         self.assertEqual(self.window.profile_list.count(), 1)
 
+    def test_profile_file_duplicate_and_export_buttons(self):
+        text = example_link()
+        source = self.directory / "import.txt"
+        source.write_text(text)
+        with patch.object(main.QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+            self.window.import_file_button.click()
+        self.window.save_profile_button.click()
+        self.window.duplicate_button.click()
+        self.assertEqual(self.window.profile_list.count(), 2)
+        destination = self.directory / "export.txt"
+        with (
+            patch.object(self.window, "confirm", return_value=True),
+            patch.object(main.QFileDialog, "getSaveFileName", return_value=(str(destination), "")),
+        ):
+            self.window.export_profile_button.click()
+        self.assertEqual(main.parse_link(destination.read_text())["uuid"], self.window.profile["uuid"])
+
+    def test_profile_editor_changes_fields_and_retains_masked_credential(self):
+        self.import_profile()
+        self.window.save_profile_button.click()
+        key = self.window.profile_key
+        original_uuid = self.window.profile["uuid"]
+
+        def accept_editor(editor):
+            self.assertEqual(editor.uuid.text(), "")
+            editor.fields["name"].setText("Edited profile")
+            editor.port.setValue(8443)
+            return True
+
+        with patch.object(main.ProfileEditor, "exec", new=accept_editor):
+            self.window.edit_profile_button.click()
+        saved = self.store.load()[key]
+        self.assertEqual((saved["name"], saved["port"], saved["uuid"]), ("Edited profile", 8443, original_uuid))
+
+    def test_settings_custom_diagnostics_keep_system_operation_buttons_disabled(self):
+        preferences = self.window.preferences
+        preferences.fields["service"].setText("test-xray.service")
+        preferences.fields["interface"].setText("test0")
+        self.window.preferences.save_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        self.assertFalse(self.window.connect_button.isEnabled())
+        self.assertFalse(self.window.backup_history_button.isEnabled())
+        self.assertTrue(self.window.status_button.isEnabled())
+        self.assertEqual(self.window.settings_store.load().interface, "test0")
+        self.assertEqual(self.check.call_args.kwargs["settings"].service, "test-xray.service")
+
+    def test_navigation_contains_only_the_five_vpn_management_pages(self):
+        tabs = self.window.tabs
+        expected = (
+            ("Dashboard", self.window.connect_button),
+            ("Profiles", self.window.import_button),
+            ("Configuration", self.window.validate_button),
+            ("Activity", self.window.clear_activity_button),
+            ("Settings", self.window.preferences.save_button),
+        )
+        self.assertEqual([tabs.tabText(index) for index in range(tabs.count())],
+                         [title for title, _ in expected])
+        for index, (title, control) in enumerate(expected):
+            with self.subTest(page=title):
+                tabs.setCurrentIndex(index)
+                self.assertTrue(tabs.currentWidget().isAncestorOf(control))
+                self.assertTrue(control.isVisibleTo(self.window))
+
+    def test_backup_restore_requires_selection_and_confirmation(self):
+        name = "mzvpn-tun-20261203T101010Z-for_test.backup"
+        with patch.object(main, "request_operation", return_value=[name]):
+            self.window.backup_history_button.click()
+            self.wait_until(lambda: self.window.worker is None)
+        self.assertFalse(self.window.restore_button.isEnabled())
+        self.window.backup_list.setCurrentIndex(0)
+        self.assertTrue(self.window.restore_button.isEnabled())
+        with patch.object(main, "operate_vpn", return_value=OperationResult("Restored.", True, self.connection)) as operate:
+            with patch.object(self.window, "confirm", return_value=False):
+                self.window.restore_button.click()
+            operate.assert_not_called()
+            with patch.object(self.window, "confirm", return_value=True):
+                self.window.restore_button.click()
+                self.wait_until(lambda: self.window.worker is None)
+        operate.assert_called_once_with("restore", backup=name)
+
+    def test_clear_activity_clears_the_local_view_and_file(self):
+        self.window.log("Example event")
+        self.assertIn("Example event", self.window.activity.toPlainText())
+        with patch.object(self.window, "confirm", return_value=True):
+            self.window.clear_activity_button.click()
+        self.assertEqual(self.window.activity.toPlainText(), "")
+        self.assertEqual(self.window.history.recent(), [])
+
     def test_ip_lookup_runs_in_a_worker(self):
         gate = threading.Event()
         self.addCleanup(gate.set)

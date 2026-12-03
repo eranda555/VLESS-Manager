@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -21,16 +22,19 @@ SERVICE_ACTIONS = {
     "restart": "VPN service restarted and is active.",
 }
 SERVICE_STATES = {"active", "inactive", "failed", "activating", "deactivating", "reloading"}
+BACKUP_NAME = re.compile(r"mzvpn-tun-[0-9]{8}T[0-9]{6}Z-[a-z0-9_]{8}\.backup")
+BACKUP_LIMIT = 100
+HELPER_ACTIONS = {*SERVICE_ACTIONS, "apply", "backups", "restore"}
 
 
 class OperationError(Exception):
     """A system operation error that omits raw subprocess output."""
 
 
-def systemctl(*arguments):
+def systemctl(*arguments, service=SERVICE):
     try:
         return subprocess.run(
-            [SYSTEMCTL, "--no-pager", "--no-ask-password", *arguments, SERVICE],
+            [SYSTEMCTL, "--no-pager", "--no-ask-password", *arguments, service],
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -47,18 +51,18 @@ def systemctl(*arguments):
         raise OperationError("Could not run systemctl.") from None
 
 
-def service_properties(*names):
-    result = systemctl("show", f"--property=LoadState,{','.join(names)}")
+def service_properties(*names, service=SERVICE):
+    result = systemctl("show", f"--property=LoadState,{','.join(names)}", service=service)
     properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     if properties.get("LoadState") == "not-found":
-        raise OperationError(f"{SERVICE} was not found.")
+        raise OperationError(f"{service} was not found.")
     if result.returncode or properties.get("LoadState") != "loaded":
-        raise OperationError(f"{SERVICE} is unavailable. Check the systemd unit and system bus.")
+        raise OperationError(f"{service} is unavailable. Check the systemd unit and system bus.")
     return properties
 
 
-def service_state():
-    properties = service_properties("ActiveState", "MainPID")
+def service_state(service=SERVICE):
+    properties = service_properties("ActiveState", "MainPID", service=service)
     state = properties.get("ActiveState")
     if state not in SERVICE_STATES:
         raise OperationError("Systemd could not report the VPN service state.")
@@ -94,12 +98,19 @@ def change_service(action):
     raise OperationError(f"{SERVICE} did not reach a stable state after {action}.")
 
 
-def request_operation(action, profile=None):
-    if action not in SERVICE_ACTIONS and action != "apply":
+def request_operation(action, profile=None, *, backup=None):
+    """Call only the installed helper, with credentials or a backup ID on stdin."""
+    if action not in HELPER_ACTIONS:
         raise OperationError("Unsupported VPN operation.")
     if not HELPER.is_file():
         raise OperationError("Install the privileged helper using the README setup commands.")
-    payload = json.dumps({key: profile[key] for key in SETTINGS}) if action == "apply" else ""
+    payload = ""
+    if action == "apply":
+        payload = json.dumps({key: profile[key] for key in SETTINGS})
+    elif action == "restore":
+        if not isinstance(backup, str) or not BACKUP_NAME.fullmatch(backup):
+            raise OperationError("The selected backup name is invalid.")
+        payload = backup
     try:
         # The helper bounds each privileged step. Let its rollback finish if needed.
         result = subprocess.run(
@@ -121,8 +132,19 @@ def request_operation(action, profile=None):
     if result.returncode == 127:
         raise OperationError("Administrator authorization was unavailable or denied.")
     message = result.stdout.strip()
-    if result.returncode not in (0, 1) or not message or len(message) > 500 or not message.isprintable():
+    limit = 6000 if action == "backups" and result.returncode == 0 else 500
+    if result.returncode not in (0, 1) or not message or len(message) > limit or not message.isprintable():
         raise OperationError("The privileged helper did not report a result. Check the VPN status.")
     if result.returncode:
         raise OperationError(message)
+    if action == "backups":
+        try:
+            names = json.loads(message)
+        except (ValueError, RecursionError):
+            names = None
+        if not isinstance(names, list) or len(names) > BACKUP_LIMIT or not all(
+            isinstance(name, str) and BACKUP_NAME.fullmatch(name) for name in names
+        ):
+            raise OperationError("The helper returned an invalid backup history.")
+        return names
     return message

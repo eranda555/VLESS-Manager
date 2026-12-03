@@ -128,3 +128,21 @@ class ProfileStore:
                 raise ProfileError("The selected profile no longer exists.")
             del data[key]
         return data
+
+    def duplicate(self, key: str) -> tuple[str, dict]:
+        """Make an explicit copy without changing the credential or system configuration."""
+        with self.edit() as data:
+            if key not in data:
+                raise ProfileError("The selected profile no longer exists.")
+            source = data[key]
+            names = {profile["name"] for profile in data.values()}
+            suffix = " (copy)"
+            name = source["name"][:120 - len(suffix)] + suffix
+            counter = 2
+            while name in names:
+                suffix = f" (copy {counter})"
+                name = source["name"][:120 - len(suffix)] + suffix
+                counter += 1
+            new_key = uuid4().hex
+            data[new_key] = {**source, "name": name}
+        return new_key, data

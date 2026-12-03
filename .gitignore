@@ -2,6 +2,8 @@ base-tun.json
 vless-config*.json
 profiles.json
 profiles.lock
+settings.json
+vless-profile*.txt
 .profiles-*
 .vless-export-*
 .vless-stage-*

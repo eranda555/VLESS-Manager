@@ -29,7 +29,7 @@ class PackageTests(unittest.TestCase):
                 [sys.executable, str(builder), "--output-dir", directory],
                 check=True, capture_output=True,
             )
-            deb = output / "vless-manager_0.1.0_all.deb"
+            deb = output / "vless-manager_0.2.1_all.deb"
             data = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", str(deb)])
             with tarfile.open(fileobj=io.BytesIO(data)) as archive:
                 members = {item.name.removeprefix("./"): item for item in archive.getmembers()}
@@ -40,6 +40,12 @@ class PackageTests(unittest.TestCase):
                 self.assertIn("usr/share/applications/vless-manager.desktop", members)
                 self.assertIn("usr/share/icons/hicolor/128x128/apps/vless-manager.png", members)
                 self.assertIn("usr/libexec/vless-manager/xray_config.py", members)
+                self.assertIn("usr/libexec/vless-manager/settings.py", members)
+                self.assertEqual(
+                    {name for name, item in members.items()
+                     if name.startswith("usr/share/doc/vless-manager/") and item.isfile()},
+                    {"usr/share/doc/vless-manager/README.md"},
+                )
                 self.assertFalse(any(
                     name.startswith(("etc/", "usr/local/"))
                     or Path(name).name in {"base-tun.json", "profiles.json", "vless-config.json"}

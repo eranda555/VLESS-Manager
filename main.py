@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+from dataclasses import replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -12,6 +13,7 @@ from PySide6.QtCore import QThread, QTimer, Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -35,22 +37,27 @@ from PySide6.QtWidgets import (
 )
 
 from activity import ActivityLog, MAX_ENTRIES
+from app_pages import ProfileEditor, SettingsPage
 from connection_check import check_connection, operate_vpn
-from profile_store import ProfileStore
-from profiles import ProfileError, parse_link, profile_identity
+from profile_store import ProfileStore, normalize_profile
+from profiles import ProfileError, format_link, parse_link, profile_identity, read_link_file
+from settings import AppSettings, SettingsStore, checked_settings
 from theme import STYLE
-from vpn_system import ACTIVE_CONFIG, SERVICE, OperationError
+from vpn_system import ACTIVE_CONFIG, HELPER, OperationError, request_operation
 from xray_config import (
+    BASE_CONFIG, XRAY_BINARY,
     ConfigurationError,
     build_config,
     export_config,
     preview_config,
     redact_text,
     validate_config,
+    write_private_text,
 )
 
 
 class TaskThread(QThread):
+    """Run blocking operations away from Qt widgets and return a sanitized result."""
     def __init__(self, task, parent):
         super().__init__(parent)
         self.task = task
@@ -60,7 +67,7 @@ class TaskThread(QThread):
     def run(self):
         try:
             self.result = self.task()
-        except (ConfigurationError, OperationError) as error:
+        except (ConfigurationError, OperationError, ProfileError) as error:
             self.error = str(error)
         except Exception:
             self.error = "The operation stopped unexpectedly."
@@ -127,6 +134,15 @@ class VlessManager(QMainWindow):
         self.close_after_task = False
         self.store = store if store is not None else ProfileStore()
         self.history = ActivityLog(self.store)
+        self.settings_store = SettingsStore(self.store)
+        settings_error = ""
+        try:
+            self.settings = self.settings_store.load()
+        except ProfileError as error:
+            self.settings = AppSettings()
+            settings_error = str(error)
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.timeout.connect(self.periodic_refresh)
 
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
@@ -140,8 +156,15 @@ class VlessManager(QMainWindow):
         self.tabs.addTab(self.profiles_page(), "Profiles")
         self.tabs.addTab(self.configuration_page(), "Configuration")
         self.tabs.addTab(self.activity_page(), "Activity")
+        self.preferences = SettingsPage(self.settings)
+        self.preferences.submitted.connect(self.save_settings)
+        self.tabs.addTab(self.preferences, "Settings")
         layout.addWidget(self.tabs)
         self.activity.setPlainText("\n".join(self.history.recent()))
+        self.activity_warning.setText(self.history.error)
+        self.configure_settings()
+        if settings_error:
+            self.report(self.preferences.status, settings_error, "error")
 
         try:
             self.saved_profiles = self.store.load()
@@ -149,7 +172,8 @@ class VlessManager(QMainWindow):
             self.report(self.profile_status, str(error), "error")
         self.populate_profiles()
         self.update_controls()
-        QTimer.singleShot(0, self.check_status)
+        if self.settings.check_on_start:
+            QTimer.singleShot(0, self.check_status)
 
     def dashboard_page(self):
         page, layout = scroll_page()
@@ -162,9 +186,12 @@ class VlessManager(QMainWindow):
         set_tone(self.service_badge, "neutral")
         header.addWidget(self.service_badge)
         content.addLayout(header)
-        self.service_detail = label(SERVICE, "muted")
+        self.service_detail = label(self.settings.service, "muted")
         self.service_detail.setWordWrap(True)
         content.addWidget(self.service_detail)
+        self.active_profile = label("", "muted")
+        self.active_profile.setWordWrap(True)
+        content.addWidget(self.active_profile)
 
         self.service_actions = QGridLayout()
         self.service_action_columns = 0
@@ -203,18 +230,22 @@ class VlessManager(QMainWindow):
         self.internet_value = label("Not checked", "value")
         self.ip_value = label("Not checked", "value")
         self.checked_value = label("Not checked", "value")
+        self.interface_title = label(f"TUN interface · {self.settings.interface}", "muted")
         for index, (name, value) in enumerate((
-            ("TUN interface · xray0", self.tun_value), ("Internet", self.internet_value),
-            ("Public IP", self.ip_value), ("Last connection check", self.checked_value),
+            (self.interface_title, self.tun_value), (label("Internet", "muted"), self.internet_value),
+            (label("Public IP", "muted"), self.ip_value), (label("Last connection check", "muted"), self.checked_value),
         )):
             row, column = divmod(index, 2)
-            grid.addWidget(label(name, "muted"), 2 * row, column)
+            grid.addWidget(name, 2 * row, column)
             value.setWordWrap(True)
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             grid.addWidget(value, 2 * row + 1, column)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         content.addLayout(grid)
+        self.network_detail = label("", "muted")
+        self.network_detail.setWordWrap(True)
+        content.addWidget(self.network_detail)
         self.ip_button = button("Check My IP", lambda checked=False: self.check_status(True))
         content.addWidget(self.ip_button, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(panel)
@@ -251,6 +282,8 @@ class VlessManager(QMainWindow):
         row.addWidget(self.link_input, stretch=1)
         self.import_button = button("Import Link", self.import_link, primary=True)
         row.addWidget(self.import_button)
+        self.import_file_button = button("Import File", self.import_profile_file)
+        row.addWidget(self.import_file_button)
         content.addLayout(row)
         self.profile_status = label()
         self.profile_status.setWordWrap(True)
@@ -271,6 +304,8 @@ class VlessManager(QMainWindow):
         actions.addWidget(self.rename_button)
         actions.addWidget(self.delete_button)
         content.addLayout(actions)
+        self.duplicate_button = button("Duplicate Profile", self.duplicate_profile)
+        content.addWidget(self.duplicate_button)
         panels.addWidget(panel, stretch=2)
 
         panel, content = card()
@@ -291,7 +326,13 @@ class VlessManager(QMainWindow):
         content.addLayout(fields)
         content.addStretch()
         self.save_profile_button = button("Save Profile", self.save_profile)
-        content.addWidget(self.save_profile_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.edit_profile_button = button("Edit Profile", self.edit_profile)
+        self.export_profile_button = button("Export Profile", self.export_profile)
+        profile_actions = QGridLayout()
+        profile_actions.addWidget(self.save_profile_button, 0, 0)
+        profile_actions.addWidget(self.edit_profile_button, 0, 1)
+        profile_actions.addWidget(self.export_profile_button, 1, 0, 1, 2)
+        content.addLayout(profile_actions)
         panels.addWidget(panel, stretch=3)
         layout.addLayout(panels)
         layout.addStretch()
@@ -306,6 +347,10 @@ class VlessManager(QMainWindow):
         self.config_profile = label("Select or import a profile.", "muted")
         self.config_profile.setWordWrap(True)
         content.addWidget(self.config_profile)
+        self.config_location = label("", "muted")
+        self.config_location.setWordWrap(True)
+        self.config_location.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        content.addWidget(self.config_location)
         actions = QGridLayout()
         self.generate_button = button("Generate Configuration", self.generate_config)
         self.validate_button = button("Validate Configuration", self.start_validation)
@@ -316,6 +361,17 @@ class VlessManager(QMainWindow):
         )):
             actions.addWidget(action, index // 2, index % 2)
         content.addLayout(actions)
+        backups = QHBoxLayout()
+        self.backup_history_button = button("Load Backups", self.load_backups)
+        self.backup_list = QComboBox()
+        self.backup_list.setAccessibleName("Configuration backup history")
+        self.backup_list.setPlaceholderText("Choose a backup")
+        self.backup_list.currentIndexChanged.connect(self.update_controls)
+        self.restore_button = button("Restore Backup", self.restore_backup)
+        backups.addWidget(self.backup_history_button)
+        backups.addWidget(self.backup_list, 1)
+        backups.addWidget(self.restore_button)
+        content.addLayout(backups)
         self.validation_status = label()
         self.validation_status.setWordWrap(True)
         content.addWidget(self.validation_status)
@@ -336,6 +392,11 @@ class VlessManager(QMainWindow):
         layout.setContentsMargins(0, 16, 3, 0)
         panel, content = card()
         content.addWidget(label("Application activity", "heading"))
+        self.clear_activity_button = button("Clear Activity", self.clear_activity)
+        content.addWidget(self.clear_activity_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.activity_warning = label("", "muted")
+        self.activity_warning.setWordWrap(True)
+        content.addWidget(self.activity_warning)
         self.activity = QPlainTextEdit()
         self.activity.setReadOnly(True)
         self.activity.setMaximumBlockCount(MAX_ENTRIES)
@@ -385,10 +446,22 @@ class VlessManager(QMainWindow):
         self.update_controls()
 
     def import_link(self):
+        self.import_profile_text(self.link_input.text())
+
+    def import_profile_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import VLESS Profile", "", "Text files (*.txt);;All files (*)")
+        if not path:
+            return
+        try:
+            self.import_profile_text(read_link_file(Path(path)))
+        except ProfileError as error:
+            self.report(self.profile_status, str(error), "error")
+
+    def import_profile_text(self, link):
         if self.worker is not None:
             return
         try:
-            profile = parse_link(self.link_input.text())
+            profile = parse_link(link)
         except ProfileError as error:
             self.validated_config = None
             self.update_controls()
@@ -415,13 +488,14 @@ class VlessManager(QMainWindow):
             key, self.saved_profiles = self.store.save(profile, self.profile_key)
         except ProfileError as error:
             self.report(self.profile_status, str(error), "error")
-            return
+            return False
         self.profile, self.profile_key = self.saved_profiles[key], key
         self.profile_fields["name"].setText(redact_text(self.profile["name"]))
         self.config_profile.setText(redact_text(self.profile["name"]))
         self.populate_profiles()
         self.update_controls()
         self.report(self.profile_status, message, "success")
+        return True
 
     def rename_profile(self):
         name, confirmed = QInputDialog.getText(
@@ -429,6 +503,52 @@ class VlessManager(QMainWindow):
         )
         if confirmed:
             self.store_profile({**self.profile, "name": name}, "Profile renamed.")
+
+    def edit_profile(self):
+        if self.profile is None:
+            return
+        editor = ProfileEditor(self.profile, self)
+        if not editor.exec():
+            return
+        try:
+            profile = normalize_profile(editor.values())
+        except ProfileError as error:
+            self.report(self.profile_status, str(error), "error")
+            return
+        if self.profile_key is None:
+            self.select_profile(profile)
+            self.report(self.profile_status, "Profile draft edited. Save it to keep the changes.", "success")
+            return
+        if self.store_profile(profile, "Profile edited."):
+            self.select_profile(self.profile, self.profile_key)
+
+    def duplicate_profile(self):
+        try:
+            key, self.saved_profiles = self.store.duplicate(self.profile_key)
+        except ProfileError as error:
+            self.report(self.profile_status, str(error), "error")
+            return
+        self.select_profile(self.saved_profiles[key], key)
+        self.populate_profiles()
+        self.report(self.profile_status, "Profile duplicated.", "success")
+
+    def export_profile(self):
+        if not self.profile or not self.confirm(
+            "Export the profile?", "The exported text contains the full VLESS link and its credential."
+        ):
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export VLESS Profile", "vless-profile.txt", "Text files (*.txt)")
+        if not path:
+            return
+        try:
+            destination = Path(path)
+            if destination.resolve() == ACTIVE_CONFIG:
+                raise ConfigurationError("Choose a separate file for the exported profile.")
+            write_private_text(format_link(self.profile) + "\n", destination)
+        except (ConfigurationError, OSError, ProfileError):
+            self.report(self.profile_status, "Could not export the profile to the selected file.", "error")
+            return
+        self.report(self.profile_status, "Profile exported with owner-only permissions.", "success")
 
     def delete_profile(self):
         if not self.confirm("Delete saved profile?", "Remove the selected profile from local storage?"):
@@ -447,25 +567,35 @@ class VlessManager(QMainWindow):
         self.config_output.setPlainText(json.dumps(preview_config(config), indent=4))
 
     def generate_config(self):
-        try:
-            config = build_config(self.profile)
-        except ConfigurationError as error:
-            self.validated_config = None
-            self.update_controls()
-            self.report(self.validation_status, str(error), "error")
+        if self.profile is None or self.worker is not None:
             return
+        self.validated_config = self.generated_config = None
+        self.config_output.clear()
+        options = {}
+        if self.settings.config_path != str(ACTIVE_CONFIG):
+            options["template"] = self.settings.config_path
+        self.start_task(
+            partial(build_config, self.profile.copy(), **options), self.validation_status,
+            "Generating the complete TUN configuration…", self.generation_finished,
+        )
+
+    def generation_finished(self, config):
         if config != self.validated_config:
             self.validated_config = None
         self.display_config(config)
-        self.update_controls()
         self.report(self.validation_status, "Complete TUN configuration generated.", "success")
 
     def start_validation(self):
         if self.profile is None or self.worker is not None:
             return
         self.validated_config = None
+        options = {}
+        if self.settings.config_path != str(ACTIVE_CONFIG):
+            options["template"] = self.settings.config_path
+        if self.settings.xray_binary != XRAY_BINARY:
+            options["xray_binary"] = self.settings.xray_binary
         self.start_task(
-            partial(validate_config, self.profile.copy()), self.validation_status,
+            partial(validate_config, self.profile.copy(), **options), self.validation_status,
             "Validating configuration with Xray…", self.validation_finished,
         )
 
@@ -494,7 +624,7 @@ class VlessManager(QMainWindow):
         self.report(self.validation_status, "Configuration saved with owner-only permissions.", "success")
 
     def apply_config(self):
-        if self.worker is not None or self.validated_config is None:
+        if self.worker is not None or self.validated_config is None or not self.settings.uses_system_target:
             return
         if not self.confirm(
             "Apply to the system VPN?",
@@ -502,10 +632,41 @@ class VlessManager(QMainWindow):
             "The app will back up the active configuration and restart xray-tun.service.",
         ):
             return
+        options = self.connection_options()
         self.start_task(
-            partial(operate_vpn, "apply", self.profile.copy()), self.validation_status,
+            partial(operate_vpn, "apply", self.profile.copy(), **options), self.validation_status,
             "Applying configuration and checking the VPN…",
-            partial(self.operation_finished, self.validation_status),
+            partial(self.operation_finished, self.validation_status, action="apply"),
+        )
+
+    def load_backups(self):
+        if not self.settings.uses_system_target:
+            return
+        self.backup_list.clear()
+        self.start_task(
+            partial(request_operation, "backups"), self.validation_status,
+            "Requesting configuration backup history…", self.backups_loaded,
+        )
+
+    def backups_loaded(self, backups):
+        self.backup_list.addItems(backups)
+        self.backup_list.setCurrentIndex(-1)
+        message = f"Loaded {len(backups)} configuration backups." if backups else "No configuration backups found."
+        self.report(self.validation_status, message, "success")
+
+    def restore_backup(self):
+        name = self.backup_list.currentText()
+        if self.worker is not None or not name or not self.settings.uses_system_target:
+            return
+        if not self.confirm(
+            "Restore configuration backup?",
+            f"Restore {name}? The app will validate this backup, save the current configuration and restart Xray.",
+        ):
+            return
+        self.start_task(
+            partial(operate_vpn, "restore", backup=name, **self.connection_options()), self.validation_status,
+            "Restoring the backup and checking the VPN…",
+            partial(self.operation_finished, self.validation_status, action="restore"),
         )
 
     def confirm(self, title, text):
@@ -518,20 +679,43 @@ class VlessManager(QMainWindow):
         return dialog.exec() == QMessageBox.StandardButton.Yes
 
     def run_service_action(self, action):
+        if not self.settings.uses_system_target:
+            return
+        progress = {
+            "start": "Connecting the VPN and checking its status…",
+            "stop": "Disconnecting the VPN and checking its status…",
+            "restart": "Restarting the VPN and checking its status…",
+        }[action]
         self.start_task(
-            partial(operate_vpn, action), self.service_status,
-            "Changing VPN service state and checking the connection…",
+            partial(operate_vpn, action, **self.connection_options()), self.service_status,
+            progress,
             partial(self.operation_finished, self.service_status),
         )
 
+    def connection_options(self):
+        if self.settings.uses_system_target and self.settings.timeout == AppSettings().timeout:
+            return {}
+        return {"settings": self.settings}
+
+    def periodic_refresh(self):
+        if QApplication.activeModalWidget() is None:
+            self.check_status()
+
     def check_status(self, include_internet=False):
         self.start_task(
-            partial(check_connection, include_internet), self.service_status,
+            partial(check_connection, include_internet, **self.connection_options()), self.service_status,
             "Checking the connection…" if include_internet else "Checking VPN service…",
             self.connection_checked,
         )
 
-    def operation_finished(self, target, result):
+    def operation_finished(self, target, result, *, action=None):
+        if result.success and action == "apply":
+            self.record_applied_profile(redact_text(self.profile["name"]))
+        if action == "restore" and result.success:
+            self.record_applied_profile("")
+            self.backup_list.clear()
+        if result.success and action in {"apply", "restore"}:
+            self.validated_config = None
         self.display_connection(result.connection, reset_internet=not result.success)
         self.report(target, result.message, "success" if result.success else "error")
         self.log_connection(result.connection)
@@ -548,10 +732,11 @@ class VlessManager(QMainWindow):
         }.get(connection.service, "warning")
         set_tone(self.service_badge, tone)
         detail = connection.service_error
+        service = self.settings.service
         if not detail:
-            detail = SERVICE
-        elif SERVICE not in detail:
-            detail = f"{SERVICE} · {detail}"
+            detail = service
+        elif service not in detail:
+            detail = f"{service} · {detail}"
         self.service_detail.setText(detail)
         self.tun_value.setText(connection.interface)
         set_tone(self.tun_value, {
@@ -562,6 +747,7 @@ class VlessManager(QMainWindow):
             self.network_checked_at = None
             self.ip_value.setText("Not checked")
             self.internet_value.setText("Not checked")
+            self.network_detail.clear()
             set_tone(self.ip_value, "neutral")
             set_tone(self.internet_value, "neutral")
         self.last_connection = identity
@@ -569,23 +755,91 @@ class VlessManager(QMainWindow):
             self.network_checked_at = connection.checked_at
             self.ip_value.setText(connection.public_ip or "Unavailable")
             self.internet_value.setText(connection.internet)
+            self.network_detail.setText(connection.detail)
             set_tone(self.ip_value, "warning" if connection.public_ip == "Unavailable" else "success")
             set_tone(self.internet_value, "success" if connection.internet == "Reachable" else "error")
         timestamp = (self.network_checked_at or connection.checked_at).astimezone()
         self.checked_value.setText(timestamp.strftime("%d %b %Y, %H:%M:%S"))
         self.checked_value.setToolTip("Latest HTTPS check" if self.network_checked_at else "Latest local status check")
+        self.refresh_profile_label()
+
+    def refresh_profile_label(self):
+        name = self.settings.last_applied
+        if not self.settings.uses_system_target:
+            name = ""
+        self.active_profile.setText(
+            f"Last applied profile · {redact_text(name)}" if name else "Active profile · Unknown to this app"
+        )
+
+    def record_applied_profile(self, name):
+        self.settings = replace(self.settings, last_applied=name)
+        try:
+            self.settings_store.save(self.settings)
+        except ProfileError as error:
+            self.report(self.preferences.status, str(error), "error")
+        self.refresh_profile_label()
+
+    def configure_settings(self):
+        self.refresh_timer.stop()
+        if self.settings.refresh_seconds:
+            self.refresh_timer.start(self.settings.refresh_seconds * 1000)
+        self.setStyleSheet(STYLE if self.settings.theme == "dark" else "")
+        self.interface_title.setText(f"TUN interface · {self.settings.interface}")
+        role = "Active configuration" if self.settings.uses_system_target else "Diagnostic configuration"
+        self.config_location.setText(f"{role} · {self.settings.config_path}")
+        xray = Path(self.settings.xray_binary)
+        source = BASE_CONFIG if self.settings.config_path == str(ACTIVE_CONFIG) else Path(self.settings.config_path)
+        binary_status = "Xray executable found" if xray.is_file() and os.access(xray, os.X_OK) else "Xray executable unavailable"
+        template_status = "draft template readable" if source.is_file() and os.access(source, os.R_OK) else "draft template unavailable"
+        helper_status = "privileged helper found" if HELPER.is_file() else "privileged helper unavailable"
+        self.preferences.detected.setText(f"{binary_status} · {template_status} · {helper_status}")
+        self.refresh_profile_label()
+
+    def save_settings(self, values):
+        if self.worker is not None:
+            return
+        try:
+            settings = checked_settings({**values, "last_applied": self.settings.last_applied})
+            self.settings_store.save(settings)
+        except ProfileError as error:
+            self.report(self.preferences.status, str(error), "error")
+            return
+        previous = self.settings
+        self.settings = settings
+        if (settings.config_path, settings.xray_binary) != (previous.config_path, previous.xray_binary):
+            self.select_profile(self.profile, self.profile_key)
+        self.configure_settings()
+        self.update_controls()
+        self.report(self.preferences.status, "Settings saved.", "success")
+        if (settings.service, settings.interface) != (previous.service, previous.interface):
+            self.last_connection = None
+            self.check_status()
+
+    def clear_activity(self):
+        if not self.confirm("Clear application activity?", "Clear this app's activity history?"):
+            return
+        try:
+            self.history.clear()
+        except ProfileError as error:
+            self.activity_warning.setText(str(error))
+            return
+        self.activity.clear()
+        self.activity_warning.setText("Application activity cleared.")
 
     def log_connection(self, connection):
         text = f"Service {connection.service} · TUN {connection.interface.lower()}"
         if connection.internet is not None:
             text += f" · Internet {connection.internet.lower()}"
-            text += " · Public IP " + ("unavailable" if connection.public_ip == "Unavailable" else "retrieved")
+            text += " · Public IP " + ("unavailable" if connection.public_ip in (None, "Unavailable") else "retrieved")
         self.log(text)
         if connection.service_error:
             self.log(connection.service_error)
+        if connection.detail:
+            self.log(connection.detail)
 
     def log(self, text):
         self.activity.appendPlainText(self.history.record(text))
+        self.activity_warning.setText(self.history.error)
 
     def report(self, widget, message, tone="neutral"):
         widget.setText(redact_text(message))
@@ -593,10 +847,12 @@ class VlessManager(QMainWindow):
         self.log(message)
 
     def start_task(self, task, target, progress, on_success):
+        """Register one worker and leave the event loop available until it finishes."""
         if self.worker is not None:
             return
         target.setText(progress)
         set_tone(target, "warning")
+        self.log(progress)
         self.worker = TaskThread(task, self)
         self.worker_label = target
         self.worker_callback = on_success
@@ -620,17 +876,28 @@ class VlessManager(QMainWindow):
 
     def update_controls(self):
         ready = self.worker is None
+        system_ready = ready and self.settings.uses_system_target
         self.dashboard_progress.setVisible(not ready and self.worker_label is self.service_status)
         has_profile = ready and self.profile is not None
         for widget in (*self.service_buttons, self.ip_button, self.link_input, self.import_button, self.profile_list):
             widget.setEnabled(ready)
+        for widget in (*self.service_buttons[:3], self.backup_history_button):
+            widget.setEnabled(system_ready)
+        self.restore_button.setEnabled(system_ready and bool(self.backup_list.currentText()))
+        self.backup_list.setEnabled(system_ready)
+        self.import_file_button.setEnabled(ready)
+        self.clear_activity_button.setEnabled(ready)
+        self.preferences.save_button.setEnabled(ready)
         for widget in (self.generate_button, self.validate_button):
             widget.setEnabled(has_profile)
         self.save_profile_button.setEnabled(has_profile and self.profile_key is None)
         self.rename_button.setEnabled(has_profile and self.profile_key is not None)
         self.delete_button.setEnabled(has_profile and self.profile_key is not None)
+        self.duplicate_button.setEnabled(has_profile and self.profile_key is not None)
+        self.edit_profile_button.setEnabled(has_profile)
+        self.export_profile_button.setEnabled(has_profile)
         self.save_config_button.setEnabled(ready and self.generated_config is not None)
-        self.apply_button.setEnabled(has_profile and self.validated_config is not None)
+        self.apply_button.setEnabled(system_ready and has_profile and self.validated_config is not None)
 
     def closeEvent(self, event):
         if self.worker is not None:

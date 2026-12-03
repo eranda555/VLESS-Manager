@@ -15,6 +15,7 @@ class ActivityLog:
     def __init__(self, store):
         self.store = store
         self.path = store.path.with_name("activity.log")
+        self.error = ""
 
     def open(self, flags):
         self.store.check_directory()
@@ -30,7 +31,10 @@ class ActivityLog:
             with os.fdopen(self.open(os.O_RDONLY), "rb") as file:
                 fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 content = file.read(MAX_BYTES).decode("utf-8", errors="replace")
+        except FileNotFoundError:
+            return []
         except (OSError, ProfileError):
+            self.error = "Could not read saved application activity."
             return []
         return [redact_text(line) for line in content.splitlines()[-MAX_ENTRIES:]]
 
@@ -51,5 +55,19 @@ class ActivityLog:
                     file.write(retained)
                 file.write(content)
         except (OSError, ProfileError):
-            pass
+            self.error = "Could not save application activity. Recent events are visible in this window."
+        else:
+            self.error = ""
         return line
+
+    def clear(self) -> None:
+        """Truncate only the application's private log under the same writer lock."""
+        try:
+            with os.fdopen(self.open(os.O_RDWR), "r+b") as file:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file.truncate()
+        except FileNotFoundError:
+            pass
+        except (OSError, ProfileError):
+            raise ProfileError("Could not clear private application activity.") from None
+        self.error = ""

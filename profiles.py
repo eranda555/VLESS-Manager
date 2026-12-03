@@ -1,10 +1,11 @@
 import ipaddress
 import os
 import re
+import stat
 import uuid
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 
 SETTINGS = (
@@ -126,10 +127,11 @@ def parse_link(link):
         params = {}
         for key, values in parse_qs(parsed.query, keep_blank_values=True, errors="strict").items():
             key = key.lower()
-            if key in URI_PARAMETERS:
-                if key in params or len(values) != 1:
-                    raise ProfileError("The VLESS link repeats a connection setting.")
-                params[key] = values[0]
+            if key not in URI_PARAMETERS:
+                raise ProfileError("The VLESS link contains an unsupported query parameter.")
+            if key in params or len(values) != 1:
+                raise ProfileError("The VLESS link repeats a connection setting.")
+            params[key] = values[0]
         server = unquote(parsed.hostname or "", errors="strict")
         client_id = unquote(parsed.username or "", errors="strict")
         name = unquote(parsed.fragment, errors="strict")
@@ -164,3 +166,34 @@ def parse_link(link):
     result["name"] = " ".join(name.split())[:120] or "VLESS Server"
     result["imported_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
     return result
+
+
+def format_link(profile: dict) -> str:
+    """Serialize a validated profile as a share link containing its credential."""
+    settings = checked_settings({key: profile[key] for key in SETTINGS})
+    host = settings["server"]
+    authority = f"[{host}]" if ":" in host else host
+    query = {
+        "type": settings["network"], "security": settings["security"],
+        "encryption": settings["encryption"], "fp": settings["fingerprint"],
+    }
+    for option in ("sni", "alpn", "flow"):
+        if settings[option]:
+            query[option] = settings[option]
+    name = quote(profile["name"], safe="")
+    return f"vless://{settings['uuid']}@{authority}:{settings['port']}?{urlencode(query)}#{name}"
+
+
+def read_link_file(path: Path) -> str:
+    """Read one small UTF-8 share link while keeping contents out of errors."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise ProfileError("Select a regular file containing one VLESS link.")
+            content = file.read(MAX_PAYLOAD_BYTES + 1)
+        if len(content) > MAX_PAYLOAD_BYTES:
+            raise ProfileError("The profile file is too large.")
+        return content.decode("utf-8-sig").strip()
+    except (OSError, UnicodeError):
+        raise ProfileError("Could not read a UTF-8 VLESS link from the selected file.") from None

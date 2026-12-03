@@ -39,8 +39,14 @@ if __name__ == "__main__":
 
 
 from profiles import MAX_PAYLOAD_BYTES, ProfileError, checked_settings
-from vpn_system import ACTIVE_CONFIG, SERVICE_ACTIONS, SYSTEM_ENV, OperationError, change_service, service_properties
-from xray_config import MAX_CONFIG_BYTES, XRAY_BINARY, ConfigurationError, merge_config, parse_config, validate_file
+from vpn_system import (
+    ACTIVE_CONFIG, BACKUP_LIMIT, BACKUP_NAME, HELPER_ACTIONS, SYSTEM_ENV,
+    OperationError, change_service, service_properties,
+)
+from xray_config import (
+    MAX_CONFIG_BYTES, XRAY_BINARY, ConfigurationError, merge_config,
+    parse_config, require_tun_inbounds, validate_file,
+)
 
 
 def verify_apply_unit():
@@ -168,13 +174,13 @@ def create_backup(directory, content):
     return path
 
 
-def restore_after_failure(backup, metadata):
+def restore_after_failure(backup, metadata, action="Apply"):
     try:
         with installation_stage(backup.read_bytes(), metadata) as path:
             os.replace(path, ACTIVE_CONFIG)
             sync_directory(ACTIVE_CONFIG.parent)
     except OSError:
-        raise OperationError(f"Apply failed and restoration failed. Backup retained as {backup.name}.") from None
+        raise OperationError(f"{action} failed and restoration failed. Backup retained as {backup.name}.") from None
 
     try:
         # Finish a pending restart before starting with the restored bytes.
@@ -182,51 +188,95 @@ def restore_after_failure(backup, metadata):
         change_service("start")
     except OperationError:
         raise OperationError(f"Previous configuration restored from {backup.name}. Its service could not restart.") from None
-    raise OperationError(f"Apply failed. Previous configuration restored from {backup.name} and service restarted.")
+    raise OperationError(f"{action} failed. Previous configuration restored from {backup.name} and service restarted.")
 
 
-def apply_config(profile, backup_directory):
-    verify_apply_unit()
+def service_ids():
     try:
         uid = pwd.getpwnam("xray").pw_uid
         gid = grp.getgrnam("xray").gr_gid
     except KeyError:
         raise OperationError("The Xray service account or group is missing.") from None
 
-    previous, metadata = read_active_config(uid, gid)
-    config = parse_config(previous, "The active Xray configuration")
-    merged = (json.dumps(merge_config(config, profile), indent=4) + "\n").encode()
+    return uid, gid
 
+
+def install_candidate(candidate, snapshot, account, backup_directory, action):
+    """Validate staged bytes, preserve the previous file, and roll back a failed restart."""
+    previous, metadata = snapshot
+    uid, gid = account
     try:
-        with staged_config(merged, (os.geteuid(), gid, 0o640)) as path:
+        with staged_config(candidate, (os.geteuid(), gid, 0o640)) as path:
             validate_file(
                 path, user=uid, group=gid, extra_groups=os.getgrouplist("xray", gid),
                 env=SYSTEM_ENV, cwd="/", umask=0o077,
             )
         if read_active_config(uid, gid) != (previous, metadata):
             raise OperationError("The active configuration changed during validation. Try Apply again.")
-        with installation_stage(merged, metadata) as path:
+        with installation_stage(candidate, metadata) as path:
             try:
                 backup = create_backup(backup_directory, previous)
             except OSError:
-                raise OperationError("Could not back up the configuration. Apply stopped.") from None
+                raise OperationError(f"Could not back up the configuration. {action} stopped.") from None
             if read_active_config(uid, gid) != (previous, metadata):
-                raise OperationError("The active configuration changed before installation. Apply stopped.")
+                raise OperationError(f"The active configuration changed before installation. {action} stopped.")
             os.replace(path, ACTIVE_CONFIG)
             try:
                 sync_directory(ACTIVE_CONFIG.parent)
                 change_service("restart")
             except (OSError, OperationError):
-                restore_after_failure(backup, metadata)
+                restore_after_failure(backup, metadata, action)
     except OSError:
         raise OperationError("Could not stage or atomically install the configuration.") from None
-    return f"Configuration applied and VPN service is active. Backup saved as {backup.name}."
+    return backup.name
+
+
+def apply_config(profile, backup_directory):
+    verify_apply_unit()
+    account = service_ids()
+    snapshot = read_active_config(*account)
+    config = parse_config(snapshot[0], "The active Xray configuration")
+    candidate = (json.dumps(merge_config(config, profile), indent=4) + "\n").encode()
+    backup = install_candidate(candidate, snapshot, account, backup_directory, "Apply")
+    return f"Configuration applied and VPN service is active. Backup saved as {backup}."
+
+
+def is_private_backup(info):
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not (info.st_mode & 0o077)
+
+
+def list_backups(directory):
+    names = (
+        entry.name for entry in directory.iterdir()
+        if BACKUP_NAME.fullmatch(entry.name) and is_private_backup(entry.lstat())
+    )
+    return sorted(names, reverse=True)[:BACKUP_LIMIT]
+
+
+def restore_config(name: str, directory: Path) -> str:
+    """Restore a known backup by ID after validating it as the Xray service account."""
+    if not BACKUP_NAME.fullmatch(name):
+        raise OperationError("The selected backup name is invalid.")
+    verify_apply_unit()
+    try:
+        descriptor = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as file:
+            if not is_private_backup(os.fstat(file.fileno())):
+                raise PermissionError
+            candidate = file.read(MAX_CONFIG_BYTES + 1)
+    except OSError:
+        raise OperationError("Could not read the selected private backup.") from None
+    require_tun_inbounds(parse_config(candidate, "The backup"))
+    account = service_ids()
+    snapshot = read_active_config(*account)
+    backup = install_candidate(candidate, snapshot, account, directory, "Restore")
+    return f"Backup restored and VPN service is active. Previous configuration saved as {backup}."
 
 
 def main(arguments, stream):
     if os.geteuid() != 0:
         raise OperationError("Administrator authorization is required.")
-    if len(arguments) != 1 or arguments[0] not in {"apply", *SERVICE_ACTIONS}:
+    if len(arguments) != 1 or arguments[0] not in HELPER_ACTIONS:
         raise OperationError("Unsupported VPN operation.")
     action = arguments[0]
     profile = None
@@ -239,13 +289,27 @@ def main(arguments, stream):
         except (ValueError, RecursionError):
             raise ProfileError("The profile settings are invalid.") from None
         profile = checked_settings(settings)
+    name = ""
+    if action == "restore":
+        try:
+            name = stream.read(100).decode("ascii")
+        except UnicodeError:
+            raise OperationError("The selected backup name is invalid.") from None
+        if not BACKUP_NAME.fullmatch(name):
+            raise OperationError("The selected backup name is invalid.")
     with operation_lock():
-        if action == "apply":
+        if action in {"apply", "backups", "restore"}:
+            path = ACTIVE_CONFIG.parent / ".vless-manager-backups"
+            if action == "backups" and not path.exists() and not path.is_symlink():
+                return "[]"
             directory = private_directory(
-                ACTIVE_CONFIG.parent / ".vless-manager-backups",
-                "Could not open the protected VPN backup directory.",
+                path, "Could not open the protected VPN backup directory.",
             )
-            return apply_config(profile, directory)
+            if action == "apply":
+                return apply_config(profile, directory)
+            if action == "restore":
+                return restore_config(name, directory)
+            return json.dumps(list_backups(directory))
         return change_service(action)
 
 

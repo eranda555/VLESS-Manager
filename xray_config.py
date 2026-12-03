@@ -2,6 +2,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -48,32 +49,42 @@ def preview_config(value):
     return redact_text(value) if isinstance(value, str) else value
 
 
-def export_config(config, path):
+def write_private_text(content: str, path: Path) -> None:
+    """Atomically replace a user-selected file with owner-only UTF-8 text."""
     try:
         descriptor, filename = tempfile.mkstemp(prefix=".vless-export-", dir=path.parent)
         temporary = Path(filename)
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-                json.dump(config, file, indent=4)
-                file.write("\n")
+                file.write(content)
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
     except OSError:
-        raise ConfigurationError("Could not save the configuration to the selected location.") from None
+        raise ConfigurationError("Could not save the file to the selected location.") from None
 
 
-def build_config(profile):
+def export_config(config, path):
+    write_private_text(json.dumps(config, indent=4) + "\n", path)
+
+
+def build_config(profile, *, template=None):
+    source = BASE_CONFIG if template is None else Path(template)
     try:
-        with BASE_CONFIG.open("rb") as template:
-            content = template.read(MAX_CONFIG_BYTES + 1)
+        descriptor = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise ConfigurationError("The Xray template must be a regular file.")
+            content = file.read(MAX_CONFIG_BYTES + 1)
     except FileNotFoundError:
-        raise ConfigurationError(f"Could not find base-tun.json in {BASE_CONFIG.parent}. See the setup instructions.") from None
+        if template is None:
+            raise ConfigurationError(f"Could not find base-tun.json in {BASE_CONFIG.parent}. See the setup instructions.") from None
+        raise ConfigurationError("Could not find the configuration selected in Settings.") from None
     except OSError:
-        raise ConfigurationError("Could not read base-tun.json.") from None
-    return merge_config(parse_config(content, "base-tun.json"), profile)
+        raise ConfigurationError("Could not read the Xray template.") from None
+    return merge_config(parse_config(content, "The Xray template"), profile)
 
 
 def parse_config(content, label):
@@ -168,14 +179,20 @@ def ensure_tun_routing(config, inbounds, default_is_vpn):
     config.setdefault("routing", {})["rules"] = [*rules, fallback]
 
 
-def merge_config(config, profile):
-    """Update the tagged outbound while retaining the rest of the complete config."""
+def require_tun_inbounds(config):
+    """Reject drafts or backups that would remove the HTTP or TUN inbound."""
     inbounds = config.get("inbounds")
     if not isinstance(inbounds, list) or not all(isinstance(item, dict) for item in inbounds):
         raise ConfigurationError("The configuration must contain its existing inbounds.")
     if not all(any(item.get("protocol") == protocol for item in inbounds)
                for protocol in ("tun", "http")):
         raise ConfigurationError("The configuration must contain both TUN and HTTP inbounds.")
+    return inbounds
+
+
+def merge_config(config, profile):
+    """Update the tagged outbound while retaining the rest of the complete config."""
+    inbounds = require_tun_inbounds(config)
 
     outbounds = config.setdefault("outbounds", [])
     if not isinstance(outbounds, list) or not all(isinstance(item, dict) for item in outbounds):
@@ -261,24 +278,28 @@ def merge_config(config, profile):
     return config
 
 
-def validate_config(profile):
-    config = build_config(profile)
+def validate_config(profile, *, template=None, xray_binary=None):
+    config = build_config(profile) if template is None else build_config(profile, template=template)
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", prefix="vless-validation-", suffix=".json"
         ) as file:
             json.dump(config, file, indent=4)
             file.flush()
-            validate_file(file.name)
+            if xray_binary is None:
+                validate_file(file.name)
+            else:
+                validate_file(file.name, xray_binary=xray_binary)
     except OSError:
         raise ConfigurationError("Could not prepare or remove the temporary configuration.") from None
     return config
 
 
-def validate_file(path, **run_options):
+def validate_file(path, *, xray_binary=None, **run_options):
+    binary = XRAY_BINARY if xray_binary is None else xray_binary
     try:
         result = subprocess.run(
-            [XRAY_BINARY, "run", "-test", "-config", str(path)],
+            [binary, "run", "-test", "-config", str(path)],
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -286,9 +307,9 @@ def validate_file(path, **run_options):
             **run_options,
         )
     except FileNotFoundError:
-        raise ConfigurationError(f"Xray was not found at {XRAY_BINARY}.") from None
+        raise ConfigurationError(f"Xray was not found at {binary}.") from None
     except PermissionError:
-        raise ConfigurationError(f"Permission to run {XRAY_BINARY} was denied.") from None
+        raise ConfigurationError(f"Permission to run {binary} was denied.") from None
     except subprocess.TimeoutExpired:
         raise ConfigurationError(f"Xray validation timed out after {VALIDATION_TIMEOUT} seconds.") from None
     except OSError:
