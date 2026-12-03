@@ -1,7 +1,9 @@
 import ipaddress
+import os
 import re
 import uuid
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
@@ -22,6 +24,13 @@ BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
 
 class ProfileError(ValueError):
     """A profile error safe for the interface and activity log."""
+
+
+def config_directory():
+    home = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    if not home.is_absolute():
+        home = Path.home() / ".config"
+    return home / "vless-manager"
 
 
 def host_name(value, label):

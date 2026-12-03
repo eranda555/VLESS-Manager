@@ -8,7 +8,10 @@ from profiles import SETTINGS
 
 ACTIVE_CONFIG = Path("/usr/local/etc/xray/mzvpn-tun.json")
 SERVICE = "xray-tun.service"
-HELPER = Path("/usr/local/libexec/vless-manager/vpn_helper.py")
+PACKAGE_DIR = Path("/usr/libexec/vless-manager")
+SOURCE_HELPER_DIR = Path("/usr/local/libexec/vless-manager")
+APP_DIR = Path(__file__).resolve().parent
+HELPER = (PACKAGE_DIR if APP_DIR == PACKAGE_DIR else SOURCE_HELPER_DIR) / "vpn_helper.py"
 PKEXEC = "/usr/bin/pkexec"
 SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEM_ENV = {"PATH": "/usr/sbin:/usr/bin", "LANG": "C"}

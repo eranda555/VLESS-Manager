@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-INSTALL_DIR = Path("/usr/local/libexec/vless-manager")
+INSTALL_DIRS = {Path("/usr/local/libexec/vless-manager"), Path("/usr/libexec/vless-manager")}
 LOCK_DIR = Path("/run/vless-manager")
 
 
@@ -29,12 +29,13 @@ def trusted_directory(path):
 
 if __name__ == "__main__":
     try:
-        if not sys.flags.isolated or Path(__file__) != INSTALL_DIR / "vpn_helper.py":
+        entry = Path(__file__)
+        if not sys.flags.isolated or entry.parent not in INSTALL_DIRS or entry.name != "vpn_helper.py":
             raise PermissionError
-        trusted_directory(INSTALL_DIR)
+        trusted_directory(entry.parent)
     except OSError:
         sys.exit("Run the root-installed helper through the desktop application.")
-    sys.path.insert(0, str(INSTALL_DIR))
+    sys.path.insert(0, str(entry.parent))
 
 
 from profiles import MAX_PAYLOAD_BYTES, ProfileError, checked_settings

@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from profiles import SETTINGS, ProfileError, checked_settings, profile_identity
+from profiles import SETTINGS, ProfileError, checked_settings, config_directory, profile_identity
 
 
 MAX_STORE_BYTES = 1024 * 1024
@@ -17,10 +17,7 @@ PROFILE_KEY = re.compile(r"[a-f0-9]{32}")
 
 
 def profile_path():
-    home = Path(os.environ.get("XDG_CONFIG_HOME", ""))
-    if not home.is_absolute():
-        home = Path.home() / ".config"
-    return home / "vless-manager" / "profiles.json"
+    return config_directory() / "profiles.json"
 
 
 def normalize_profile(profile):

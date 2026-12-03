@@ -6,8 +6,16 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from profiles import config_directory
+from vpn_system import APP_DIR, PACKAGE_DIR
 
-BASE_CONFIG = Path(__file__).with_name("base-tun.json")
+
+def template_path(app_dir):
+    template_dir = config_directory() if app_dir == PACKAGE_DIR else app_dir
+    return template_dir / "base-tun.json"
+
+
+BASE_CONFIG = template_path(APP_DIR)
 XRAY_BINARY = "/usr/local/bin/xray"
 VALIDATION_TIMEOUT = 15
 MAX_CONFIG_BYTES = 4 * 1024 * 1024
@@ -62,7 +70,7 @@ def build_config(profile):
         with BASE_CONFIG.open("rb") as template:
             content = template.read(MAX_CONFIG_BYTES + 1)
     except FileNotFoundError:
-        raise ConfigurationError("Could not find base-tun.json.") from None
+        raise ConfigurationError(f"Could not find base-tun.json in {BASE_CONFIG.parent}. See the setup instructions.") from None
     except OSError:
         raise ConfigurationError("Could not read base-tun.json.") from None
     return merge_config(parse_config(content, "base-tun.json"), profile)
